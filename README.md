@@ -1,7 +1,7 @@
 # 扫码读文本 · Psytec QR Code Editor 配套工具
 
 用手机相机扫 Psytec QR Code Editor 生成的二维码时，放在网址参数里的文字可能只显示在地址栏。
-\n本项目--**扫码读文本**会在 Android 应用内展开这些文字，保留换行，方便一键复制。支持离线扫码和导入二维码图片。
+本项目--**扫码读文本**会在 Android 应用内展开这些文字，保留换行，方便一键复制。支持离线扫码和导入二维码图片。
 
 [下载 Android APK](https://github.com/bsxucome/qr-text-reader/releases/latest) · [Psytec QR Code Editor 官网](https://psytec.co.jp/freesoft/01/)
 
