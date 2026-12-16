@@ -8,6 +8,7 @@ import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ImageFormat;
@@ -38,6 +39,7 @@ import android.widget.Toast;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -46,6 +48,7 @@ import java.util.concurrent.Executors;
 public final class MainActivity extends Activity {
     private static final int CAMERA_PERMISSION = 12;
     private static final int PICK_IMAGE = 14;
+    private static final int SAVE_EMBEDDED_IMAGE = 15;
     private static final int PAPER = 0xFFF3F5FC;
     private static final int INK = 0xFF18203A;
     private static final int MUTED = 0xFF505B76;
@@ -242,6 +245,13 @@ public final class MainActivity extends Activity {
         cards.setPadding(0, 0, 0, dp(4));
         scroll.addView(cards, new ScrollView.LayoutParams(-1, -2));
 
+        QrImage embeddedImage = QrImage.fromPayload(raw);
+        Bitmap embeddedPreview = embeddedImage == null ? null : embeddedImage.preview();
+        if (embeddedPreview != null) {
+            showEmbeddedImage(page, cards, embeddedImage, embeddedPreview);
+            return;
+        }
+
         if (!content.fields.isEmpty()) {
             LinearLayout decoded = card();
             add(cards, decoded, 0);
@@ -307,6 +317,61 @@ public final class MainActivity extends Activity {
         setContentView(page);
     }
 
+    private void showEmbeddedImage(LinearLayout page, LinearLayout cards, QrImage image, Bitmap bitmap) {
+        LinearLayout previewCard = card();
+        add(cards, previewCard, 0);
+        add(previewCard, text("二维码内嵌图片", 14, ACCENT, true), 0);
+        ImageView picture = new ImageView(this);
+        picture.setContentDescription("内嵌图片预览");
+        picture.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        picture.setImageBitmap(bitmap);
+        LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(-1, dp(216));
+        size.topMargin = dp(10);
+        previewCard.addView(picture, size);
+
+        LinearLayout actions = column();
+        add(page, actions, 14);
+        add(actions, button("保存图片", true, () -> chooseImageDestination(image)), 0);
+        add(actions, button("继续扫码", false, R.drawable.ic_target, this::showScanner), 10);
+        setContentView(page);
+    }
+
+    private void chooseImageDestination(QrImage image) {
+        Intent create = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        create.addCategory(Intent.CATEGORY_OPENABLE);
+        create.setType(image.mime);
+        create.putExtra(Intent.EXTRA_TITLE, "二维码图片." + image.extension);
+        try {
+            startActivityForResult(create, SAVE_EMBEDDED_IMAGE);
+        } catch (android.content.ActivityNotFoundException unavailable) {
+            Toast.makeText(this, "设备上没有可用的文件保存工具", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void saveEmbeddedImage(Uri uri) {
+        if (result == null) return;
+        QrImage image = QrImage.fromPayload(result.texts.get(encodingIndex));
+        if (image == null) return;
+        worker.execute(() -> {
+            try (OutputStream output = getContentResolver().openOutputStream(uri, "w")) {
+                if (output == null) throw new IOException("No output stream");
+                output.write(image.bytes);
+            } catch (IOException | SecurityException error) {
+                showSaveStatus("无法保存图片，请重新选择位置");
+                return;
+            }
+            showSaveStatus("图片已保存");
+        });
+    }
+
+    private void showSaveStatus(String message) {
+        runOnUiThread(() -> {
+            if (!isDestroyed() && !isFinishing()) {
+                Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
     private void copy(String value) {
         ClipboardManager clipboard = getSystemService(ClipboardManager.class);
         clipboard.setPrimaryClip(ClipData.newPlainText("二维码内容", value));
@@ -357,9 +422,12 @@ public final class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int request, int status, Intent data) {
         super.onActivityResult(request, status, data);
-        if (request != PICK_IMAGE || status != RESULT_OK || data == null || data.getData() == null) {
+        if (status != RESULT_OK || data == null || data.getData() == null) return;
+        if (request == SAVE_EMBEDDED_IMAGE) {
+            saveEmbeddedImage(data.getData());
             return;
         }
+        if (request != PICK_IMAGE) return;
         Uri uri = data.getData();
         readingImage = true;
         closeCamera();
