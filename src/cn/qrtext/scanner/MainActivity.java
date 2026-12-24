@@ -25,7 +25,9 @@ import android.hardware.Camera;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.GestureDetector;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.TextureView;
 import android.view.View;
@@ -57,7 +59,7 @@ public final class MainActivity extends Activity {
     private static final int PALE = 0xFFE8ECFF;
     private static final int LINE = 0xFFDFE4F5;
     private static final int MINT = 0xFFA6F3D5;
-    private static final String AIM = "将二维码对准取景框";
+    private static final String AIM = "对准二维码 · 双击变焦";
     private static final String IMPORT_IMAGE = "导入图片";
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -76,6 +78,9 @@ public final class MainActivity extends Activity {
     private int cameraRotation;
     private int previewWidth;
     private int previewHeight;
+    private boolean zoomed;
+    private int cameraZoomIndex;
+    private int cameraZoomRatio;
     private String previousCameraText;
     private int emptyFrames;
 
@@ -162,6 +167,26 @@ public final class MainActivity extends Activity {
 
         preview = new TextureView(this);
         preview.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        GestureDetector gestures = new GestureDetector(this,
+                new GestureDetector.SimpleOnGestureListener() {
+                    @Override
+                    public boolean onDown(MotionEvent event) {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean onSingleTapConfirmed(MotionEvent event) {
+                        autofocus();
+                        return true;
+                    }
+
+                    @Override
+                    public boolean onDoubleTap(MotionEvent event) {
+                        toggleZoom();
+                        return true;
+                    }
+                });
+        preview.setOnTouchListener((view, event) -> gestures.onTouchEvent(event));
         cameraPanel.addView(preview, new FrameLayout.LayoutParams(-1, -1));
         preview.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override
@@ -485,6 +510,13 @@ public final class MainActivity extends Activity {
 
             camera = Camera.open(selected);
             Camera.Parameters parameters = camera.getParameters();
+            zoomed = false;
+            cameraZoomIndex = findZoomIndex(parameters);
+            cameraZoomRatio = cameraZoomIndex > 0
+                    ? parameters.getZoomRatios().get(cameraZoomIndex) : 200;
+            if (parameters.isZoomSupported()) {
+                parameters.setZoom(0);
+            }
             Camera.Size size = choosePreviewSize(parameters.getSupportedPreviewSizes());
             parameters.setPreviewSize(size.width, size.height);
             parameters.setPreviewFormat(ImageFormat.NV21);
@@ -493,7 +525,6 @@ public final class MainActivity extends Activity {
                 parameters.setFocusMode(Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE);
             } else if (focusModes != null && focusModes.contains(Camera.Parameters.FOCUS_MODE_AUTO)) {
                 parameters.setFocusMode(Camera.Parameters.FOCUS_MODE_AUTO);
-                preview.setOnClickListener(view -> autofocus());
             }
             List<String> flashModes = parameters.getSupportedFlashModes();
             boolean torchAvailable = flashModes != null && flashModes.contains(Camera.Parameters.FLASH_MODE_TORCH);
@@ -588,6 +619,51 @@ public final class MainActivity extends Activity {
         } catch (RuntimeException ignored) { }
     }
 
+    private int findZoomIndex(Camera.Parameters parameters) {
+        if (!parameters.isZoomSupported()) {
+            return 0;
+        }
+        List<Integer> ratios = parameters.getZoomRatios();
+        if (ratios == null) {
+            return 0;
+        }
+        int closest = 0;
+        int distance = Integer.MAX_VALUE;
+        for (int index = 1; index < ratios.size() && index <= parameters.getMaxZoom(); index++) {
+            int ratio = ratios.get(index);
+            if (ratio > 100 && Math.abs(ratio - 200) < distance) {
+                closest = index;
+                distance = Math.abs(ratio - 200);
+            }
+        }
+        return closest;
+    }
+
+    private void toggleZoom() {
+        if (camera == null) {
+            return;
+        }
+        boolean magnify = !zoomed;
+        try {
+            if (cameraZoomIndex > 0) {
+                Camera.Parameters parameters = camera.getParameters();
+                parameters.setZoom(magnify ? cameraZoomIndex : 0);
+                camera.setParameters(parameters);
+            }
+            zoomed = magnify;
+            fitPreview();
+            autofocus();
+            String ratio = cameraZoomRatio % 100 == 0
+                    ? String.valueOf(cameraZoomRatio / 100)
+                    : String.format(java.util.Locale.ROOT, "%.2f", cameraZoomRatio / 100f)
+                            .replaceFirst("0$", "");
+            Toast.makeText(this, zoomed ? "已放大至 " + ratio + "×" : "已恢复至 1×",
+                    Toast.LENGTH_SHORT).show();
+        } catch (RuntimeException unavailable) {
+            Toast.makeText(this, "变焦失败，请重试", Toast.LENGTH_SHORT).show();
+        }
+    }
+
     private void fitPreview() {
         if (preview == null || previewWidth == 0 || preview.getWidth() == 0 || preview.getHeight() == 0) {
             return;
@@ -598,8 +674,10 @@ public final class MainActivity extends Activity {
         float width = preview.getWidth();
         float height = preview.getHeight();
         float viewRatio = width / height;
+        float scale = zoomed && cameraZoomIndex == 0 ? 2f : 1f;
         Matrix matrix = new Matrix();
-        matrix.setScale(Math.max(1, contentRatio / viewRatio), Math.max(1, viewRatio / contentRatio),
+        matrix.setScale(scale * Math.max(1, contentRatio / viewRatio),
+                scale * Math.max(1, viewRatio / contentRatio),
                 width / 2, height / 2);
         preview.setTransform(matrix);
     }
@@ -610,8 +688,9 @@ public final class MainActivity extends Activity {
         }
         int width = previewWidth;
         int height = previewHeight;
+        boolean magnifiedPreview = zoomed && cameraZoomIndex == 0;
         worker.execute(() -> {
-            QrDecoder.Scan decoded = decoder.frame(bytes, width, height);
+            QrDecoder.Scan decoded = decoder.frame(bytes, width, height, magnifiedPreview);
             runOnUiThread(() -> {
                 if (source != camera || !resumed || isFinishing()) {
                     return;

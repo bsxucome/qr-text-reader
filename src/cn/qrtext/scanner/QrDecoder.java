@@ -51,9 +51,12 @@ final class QrDecoder {
 
     private final QRCodeReader reader = new QRCodeReader();
 
-    Scan frame(byte[] bytes, int width, int height) {
+    Scan frame(byte[] bytes, int width, int height, boolean magnifiedPreview) {
+        int cropWidth = magnifiedPreview ? width / 2 : width;
+        int cropHeight = magnifiedPreview ? height / 2 : height;
         return decode(new PlanarYUVLuminanceSource(bytes, width, height,
-                0, 0, width, height, false));
+                (width - cropWidth) / 2, (height - cropHeight) / 2,
+                cropWidth, cropHeight, false));
     }
 
     Scan image(InputStream stream, int sampleSize) {
