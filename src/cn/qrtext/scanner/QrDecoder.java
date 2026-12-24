@@ -51,9 +51,9 @@ final class QrDecoder {
 
     private final QRCodeReader reader = new QRCodeReader();
 
-    Scan frame(byte[] bytes, int width, int height, boolean magnifiedPreview) {
-        int cropWidth = magnifiedPreview ? width / 2 : width;
-        int cropHeight = magnifiedPreview ? height / 2 : height;
+    Scan frame(byte[] bytes, int width, int height, float zoom) {
+        int cropWidth = Math.max(1, Math.round(width / zoom));
+        int cropHeight = Math.max(1, Math.round(height / zoom));
         return decode(new PlanarYUVLuminanceSource(bytes, width, height,
                 (width - cropWidth) / 2, (height - cropHeight) / 2,
                 cropWidth, cropHeight, false));

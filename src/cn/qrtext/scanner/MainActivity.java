@@ -25,6 +25,7 @@ import android.hardware.Camera;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -42,6 +43,7 @@ import android.widget.Toast;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -59,13 +61,16 @@ public final class MainActivity extends Activity {
     private static final int PALE = 0xFFE8ECFF;
     private static final int LINE = 0xFFDFE4F5;
     private static final int MINT = 0xFFA6F3D5;
-    private static final String AIM = "对准二维码 · 双击变焦";
+    private static final float MAX_SOFTWARE_ZOOM = 4f;
+    private static final long CAMERA_ZOOM_INTERVAL_MS = 50;
+    private static final String AIM = "对准二维码 · 双指缩放";
     private static final String IMPORT_IMAGE = "导入图片";
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final QrDecoder decoder = new QrDecoder();
     private TextureView preview;
     private TextView scanStatus;
+    private TextView zoomBadge;
     private ImageButton torch;
     private TextView cameraAction;
     private Camera camera;
@@ -78,9 +83,11 @@ public final class MainActivity extends Activity {
     private int cameraRotation;
     private int previewWidth;
     private int previewHeight;
-    private boolean zoomed;
+    private List<Integer> cameraZoomRatios;
     private int cameraZoomIndex;
-    private int cameraZoomRatio;
+    private float zoomRatio = 1f;
+    private float requestedZoom = 1f;
+    private long lastCameraZoomChange;
     private String previousCameraText;
     private int emptyFrames;
 
@@ -167,26 +174,7 @@ public final class MainActivity extends Activity {
 
         preview = new TextureView(this);
         preview.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        GestureDetector gestures = new GestureDetector(this,
-                new GestureDetector.SimpleOnGestureListener() {
-                    @Override
-                    public boolean onDown(MotionEvent event) {
-                        return true;
-                    }
-
-                    @Override
-                    public boolean onSingleTapConfirmed(MotionEvent event) {
-                        autofocus();
-                        return true;
-                    }
-
-                    @Override
-                    public boolean onDoubleTap(MotionEvent event) {
-                        toggleZoom();
-                        return true;
-                    }
-                });
-        preview.setOnTouchListener((view, event) -> gestures.onTouchEvent(event));
+        bindPreviewGestures();
         cameraPanel.addView(preview, new FrameLayout.LayoutParams(-1, -1));
         preview.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override
@@ -213,6 +201,17 @@ public final class MainActivity extends Activity {
         View guide = new ScanGuide();
         guide.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         cameraPanel.addView(guide, new FrameLayout.LayoutParams(-1, -1));
+
+        zoomBadge = text("", 14, Color.WHITE, true);
+        zoomBadge.setGravity(Gravity.CENTER);
+        zoomBadge.setPadding(dp(12), dp(6), dp(12), dp(6));
+        zoomBadge.setBackground(shape(0xE51B2540, 14, Color.TRANSPARENT));
+        zoomBadge.setVisibility(View.GONE);
+        FrameLayout.LayoutParams zoomBox = new FrameLayout.LayoutParams(-2, -2,
+                Gravity.TOP | Gravity.START);
+        zoomBox.topMargin = dp(12);
+        zoomBox.setMarginStart(dp(12));
+        cameraPanel.addView(zoomBadge, zoomBox);
 
         torch = new ImageButton(this);
         torch.setPadding(dp(12), dp(12), dp(12), dp(12));
@@ -510,13 +509,7 @@ public final class MainActivity extends Activity {
 
             camera = Camera.open(selected);
             Camera.Parameters parameters = camera.getParameters();
-            zoomed = false;
-            cameraZoomIndex = findZoomIndex(parameters);
-            cameraZoomRatio = cameraZoomIndex > 0
-                    ? parameters.getZoomRatios().get(cameraZoomIndex) : 200;
-            if (parameters.isZoomSupported()) {
-                parameters.setZoom(0);
-            }
+            resetZoom(parameters);
             Camera.Size size = choosePreviewSize(parameters.getSupportedPreviewSizes());
             parameters.setPreviewSize(size.width, size.height);
             parameters.setPreviewFormat(ImageFormat.NV21);
@@ -619,49 +612,168 @@ public final class MainActivity extends Activity {
         } catch (RuntimeException ignored) { }
     }
 
-    private int findZoomIndex(Camera.Parameters parameters) {
-        if (!parameters.isZoomSupported()) {
-            return 0;
+    private void bindPreviewGestures() {
+        GestureDetector taps = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
+            @Override
+            public boolean onDown(MotionEvent event) {
+                return true;
+            }
+
+            @Override
+            public boolean onSingleTapConfirmed(MotionEvent event) {
+                autofocus();
+                return true;
+            }
+
+            @Override
+            public boolean onDoubleTap(MotionEvent event) {
+                toggleZoom();
+                return true;
+            }
+        });
+        preview.setOnTouchListener(new View.OnTouchListener() {
+            private boolean multiplePointers;
+            private float previousSpan;
+
+            @Override
+            public boolean onTouch(View view, MotionEvent event) {
+                int action = event.getActionMasked();
+                int pointers = event.getPointerCount();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    multiplePointers = false;
+                    previousSpan = 0f;
+                }
+                if (pointers > 1 && !multiplePointers) {
+                    multiplePointers = true;
+                    MotionEvent cancel = MotionEvent.obtain(event);
+                    cancel.setAction(MotionEvent.ACTION_CANCEL);
+                    taps.onTouchEvent(cancel);
+                    cancel.recycle();
+                }
+                if (!multiplePointers) {
+                    taps.onTouchEvent(event);
+                } else if (camera != null && pointers == 2 && action == MotionEvent.ACTION_MOVE) {
+                    float span = pinchSpan(event);
+                    if (previousSpan > 0f) {
+                        requestedZoom = clampZoom(requestedZoom * span / previousSpan);
+                        applyZoom(false);
+                    } else {
+                        requestedZoom = zoomRatio;
+                    }
+                    previousSpan = span;
+                } else if (camera != null && pointers == 2 && action == MotionEvent.ACTION_POINTER_DOWN) {
+                    requestedZoom = zoomRatio;
+                    previousSpan = pinchSpan(event);
+                } else if (previousSpan > 0f) {
+                    previousSpan = 0f;
+                    if (camera != null && action != MotionEvent.ACTION_CANCEL) {
+                        finishZoom();
+                    }
+                }
+                return true;
+            }
+
+            private float pinchSpan(MotionEvent event) {
+                return Math.max(dp(24), (float) Math.hypot(event.getX(0) - event.getX(1),
+                        event.getY(0) - event.getY(1)));
+            }
+        });
+    }
+
+    private void resetZoom(Camera.Parameters parameters) {
+        cameraZoomRatios = null;
+        cameraZoomIndex = 0;
+        zoomRatio = 1f;
+        requestedZoom = 1f;
+        lastCameraZoomChange = 0;
+        zoomBadge.setVisibility(View.GONE);
+        if (parameters.isZoomSupported()) {
+            parameters.setZoom(0);
+            List<Integer> ratios = parameters.getZoomRatios();
+            if (ratios != null) {
+                int count = Math.min(ratios.size(), parameters.getMaxZoom() + 1);
+                if (count > 1 && ratios.get(count - 1) > 100) {
+                    cameraZoomRatios = ratios.subList(0, count);
+                }
+            }
         }
-        List<Integer> ratios = parameters.getZoomRatios();
-        if (ratios == null) {
-            return 0;
-        }
+    }
+
+    private float clampZoom(float target) {
+        float max = cameraZoomRatios == null ? MAX_SOFTWARE_ZOOM
+                : cameraZoomRatios.get(cameraZoomRatios.size() - 1) / 100f;
+        return Math.max(1f, Math.min(target, max));
+    }
+
+    private int findZoomIndex() {
         int closest = 0;
-        int distance = Integer.MAX_VALUE;
-        for (int index = 1; index < ratios.size() && index <= parameters.getMaxZoom(); index++) {
-            int ratio = ratios.get(index);
-            if (ratio > 100 && Math.abs(ratio - 200) < distance) {
+        int target = Math.round(requestedZoom * 100);
+        int distance = Math.abs(cameraZoomRatios.get(0) - target);
+        for (int index = 1; index < cameraZoomRatios.size(); index++) {
+            int nextDistance = Math.abs(cameraZoomRatios.get(index) - target);
+            if (nextDistance < distance) {
                 closest = index;
-                distance = Math.abs(ratio - 200);
+                distance = nextDistance;
             }
         }
         return closest;
+    }
+
+    private boolean applyZoom(boolean immediate) {
+        if (camera == null) {
+            return false;
+        }
+        if (cameraZoomRatios == null) {
+            zoomRatio = requestedZoom;
+            fitPreview();
+        } else {
+            int next = findZoomIndex();
+            long now = SystemClock.uptimeMillis();
+            if (next == cameraZoomIndex || (!immediate && now - lastCameraZoomChange < CAMERA_ZOOM_INTERVAL_MS)) {
+                return true;
+            }
+            lastCameraZoomChange = now;
+            try {
+                Camera.Parameters parameters = camera.getParameters();
+                parameters.setZoom(next);
+                camera.setParameters(parameters);
+            } catch (RuntimeException unavailable) {
+                return false;
+            }
+            cameraZoomIndex = next;
+            zoomRatio = cameraZoomRatios.get(next) / 100f;
+        }
+        zoomBadge.setText(zoomText());
+        zoomBadge.setVisibility(zoomRatio > 1f ? View.VISIBLE : View.GONE);
+        return true;
+    }
+
+    private boolean finishZoom() {
+        if (!applyZoom(true)) {
+            Toast.makeText(this, "变焦失败，请重试", Toast.LENGTH_SHORT).show();
+            return false;
+        }
+        autofocus();
+        return true;
     }
 
     private void toggleZoom() {
         if (camera == null) {
             return;
         }
-        boolean magnify = !zoomed;
-        try {
-            if (cameraZoomIndex > 0) {
-                Camera.Parameters parameters = camera.getParameters();
-                parameters.setZoom(magnify ? cameraZoomIndex : 0);
-                camera.setParameters(parameters);
-            }
-            zoomed = magnify;
-            fitPreview();
-            autofocus();
-            String ratio = cameraZoomRatio % 100 == 0
-                    ? String.valueOf(cameraZoomRatio / 100)
-                    : String.format(java.util.Locale.ROOT, "%.2f", cameraZoomRatio / 100f)
-                            .replaceFirst("0$", "");
-            Toast.makeText(this, zoomed ? "已放大至 " + ratio + "×" : "已恢复至 1×",
+        requestedZoom = clampZoom(zoomRatio > 1f ? 1f : 2f);
+        if (finishZoom()) {
+            Toast.makeText(this, zoomRatio > 1f ? "已放大至 " + zoomText() : "已恢复至 1×",
                     Toast.LENGTH_SHORT).show();
-        } catch (RuntimeException unavailable) {
-            Toast.makeText(this, "变焦失败，请重试", Toast.LENGTH_SHORT).show();
         }
+    }
+
+    private String zoomText() {
+        return BigDecimal.valueOf(Math.round(zoomRatio * 100), 2).stripTrailingZeros().toPlainString() + "×";
+    }
+
+    private float previewZoom() {
+        return cameraZoomRatios == null ? zoomRatio : 1f;
     }
 
     private void fitPreview() {
@@ -674,7 +786,7 @@ public final class MainActivity extends Activity {
         float width = preview.getWidth();
         float height = preview.getHeight();
         float viewRatio = width / height;
-        float scale = zoomed && cameraZoomIndex == 0 ? 2f : 1f;
+        float scale = previewZoom();
         Matrix matrix = new Matrix();
         matrix.setScale(scale * Math.max(1, contentRatio / viewRatio),
                 scale * Math.max(1, viewRatio / contentRatio),
@@ -688,9 +800,9 @@ public final class MainActivity extends Activity {
         }
         int width = previewWidth;
         int height = previewHeight;
-        boolean magnifiedPreview = zoomed && cameraZoomIndex == 0;
+        float zoom = previewZoom();
         worker.execute(() -> {
-            QrDecoder.Scan decoded = decoder.frame(bytes, width, height, magnifiedPreview);
+            QrDecoder.Scan decoded = decoder.frame(bytes, width, height, zoom);
             runOnUiThread(() -> {
                 if (source != camera || !resumed || isFinishing()) {
                     return;
@@ -726,6 +838,7 @@ public final class MainActivity extends Activity {
         camera = null;
         if (closing != null) {
             updateTorch(false, false);
+            zoomBadge.setVisibility(View.GONE);
             try {
                 closing.setPreviewCallback(null);
                 closing.stopPreview();
