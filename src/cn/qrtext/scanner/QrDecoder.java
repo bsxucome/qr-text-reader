@@ -30,10 +30,10 @@ final class QrDecoder {
         final ArrayList<String> encodings;
         final ArrayList<String> texts;
 
-        Scan(String text) {
+        Scan(String encoding, String text) {
             encodings = new ArrayList<>();
             texts = new ArrayList<>();
-            add("自动识别", text);
+            add(encoding, text);
         }
 
         Scan(ArrayList<String> encodings, ArrayList<String> texts) {
@@ -107,7 +107,8 @@ final class QrDecoder {
 
     @SuppressWarnings("unchecked")
     private Scan withLegacyEncodings(BinaryBitmap bitmap, Result decoded) {
-        Scan scan = new Scan(decoded.getText());
+        String original = decoded.getText();
+        Scan scan = new Scan("自动识别", original);
         String type = (String) decoded.getResultMetadata().get(ResultMetadataType.SYMBOLOGY_IDENTIFIER);
         List<byte[]> segments = (List<byte[]>) decoded.getResultMetadata().get(ResultMetadataType.BYTE_SEGMENTS);
         if (!"]Q1".equals(type) || segments == null || validText(segments, StandardCharsets.UTF_8)) {
@@ -119,14 +120,48 @@ final class QrDecoder {
             try {
                 if (validText(segments, Charset.forName(encoding))) {
                     hints.put(DecodeHintType.CHARACTER_SET, encoding);
-                    String label = encoding.equals("GB18030") ? "简体中文 · GBK" : "日文 · Shift JIS";
-                    scan.add(label, reader.decode(bitmap, hints).getText());
+                    String candidate = reader.decode(bitmap, hints).getText();
+                    boolean chinese = encoding.equals("GB18030");
+                    String label = chinese ? "简体中文 · GBK" : "日文 · Shift JIS";
+                    if (chinese && preferChinese(original, candidate)) {
+                        scan = new Scan(label, candidate);
+                        scan.add("原始解码", original);
+                    } else {
+                        scan.add(label, candidate);
+                    }
                 }
             } catch (IllegalArgumentException | ReaderException unsupported) {
                 reader.reset();
             }
         }
         return scan;
+    }
+
+    // An unmarked GBK byte sequence can also look like Latin-1 or half-width kana.
+    // Prefer a lossless reading over replacement characters, then compare Han content.
+    private static boolean preferChinese(String original, String candidate) {
+        int suspect = 0;
+        for (int i = 0; i < original.length(); i++) {
+            char c = original.charAt(i);
+            if (c == '\uFFFD') {
+                return candidate.indexOf('\uFFFD') < 0;
+            }
+            if ((c >= '\u0080' && c <= '\u00FF') || (c >= '\uFF61' && c <= '\uFF9F')) {
+                suspect++;
+            }
+        }
+        return suspect >= 2 && countHan(candidate) > countHan(original);
+    }
+
+    private static int countHan(String text) {
+        int count = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c >= '\u4E00' && c <= '\u9FFF') {
+                count++;
+            }
+        }
+        return count;
     }
 
     private static boolean validText(List<byte[]> segments, Charset charset) {
